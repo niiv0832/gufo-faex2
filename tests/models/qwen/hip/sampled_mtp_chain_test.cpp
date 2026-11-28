@@ -43,6 +43,7 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/core/json.hpp"
 #include "src/core/json_constraint.hpp"
+#include "tests/models/qwen/hip/support/mtp_q4k_reference.hpp"
 #include "tests/models/qwen/hip/support/sampled_float_bound.hpp"
 #include "tests/models/qwen/hip/support/sampled_mtp_harness.hpp"
 
@@ -169,7 +170,21 @@ struct World {
   std::unique_ptr<gufo::hip::QwenMtpGpuExecutor> head;
   std::span<const Token> draft_ids;
   std::size_t vocab;
+  gufo::test::DraftQ4KReference packed;
 };
+
+std::vector<float> ReferenceHead(World& world, std::span<const Token> history,
+                                 bool whole) {
+  auto logits =
+      gufo::test::HeadLogits(*world.head, history, world.reference, true);
+  if (!whole && world.packed.Active()) {
+    const auto compact =
+        world.packed.DeviceLogits(world.head->CopyLastHidden());
+    for (std::size_t i = 0; i < compact.size(); ++i)
+      logits[world.draft_ids[i]] = compact[i];
+  }
+  return logits;
+}
 
 Prediction Predict(World& world, const Cut& cut, const Filters& filters,
                    std::span<const std::uint8_t> allowed = {}) {
@@ -177,11 +192,10 @@ Prediction Predict(World& world, const Cut& cut, const Filters& filters,
   world.reference.Start(cut.prompt);
   prediction.target_logits = world.reference.Decode(cut.current);
   const auto sequence = cut.Sequence();
-  prediction.head_logits =
-      gufo::test::HeadLogits(*world.head, sequence, world.reference, true);
   prediction.whole =
       world.draft_ids.empty() ||
       gufo::test::NeedsWholeVocabulary(sequence, world.draft_ids);
+  prediction.head_logits = ReferenceHead(world, sequence, prediction.whole);
   prediction.draft =
       gufo::test::ExpectedDraft(prediction.head_logits, world.draft_ids,
                                 prediction.whole, filters.temperature);
@@ -318,8 +332,7 @@ void Dissect(World& world, Session& session, const Cut& cut,
     return;
   const DraftRow draft = RowOf(proposal);
 
-  // The draft vocabulary gives each of its tokens the logit of the whole
-  // head.
+  // Every compact logit matches the corresponding reference weight row.
   if (!prediction.whole) {
     const auto shortlist =
         gufo::test::HeadLogits(*world.head, sequence, world.reference, false);
@@ -330,7 +343,7 @@ void Dissect(World& world, Session& session, const Cut& cut,
                                sizeof(float)) != 0;
     Expect(differing == 0,
            label +
-               ": a draft-vocabulary logit is not the whole head's logit "
+               ": a draft-vocabulary logit differs from the reference "
                "of the same token");
   }
 
@@ -648,11 +661,10 @@ void EndToEnd(World& world, Session& session, const Cut& cut,
 
   // The draft side: its next proposal is the reference row of this history.
   {
-    const auto head_logits =
-        gufo::test::HeadLogits(*world.head, history, world.reference, true);
     const bool whole =
         world.draft_ids.empty() ||
         gufo::test::NeedsWholeVocabulary(history, world.draft_ids);
+    const auto head_logits = ReferenceHead(world, history, whole);
     Prediction next;
     next.draft = gufo::test::ExpectedDraft(head_logits, world.draft_ids, whole,
                                            request.filters.temperature);
@@ -971,9 +983,12 @@ int main(int argc, char** argv) {
                tokenizer.IsStopToken(sampled_cases::kImEnd),
            "the end of turn is not the stop token");
 
-    World world{*stand, Reference(*stand, kContext), nullptr,
+    World world{*stand,
+                Reference(*stand, kContext),
+                nullptr,
                 stand->mtp->GetDraftVocab().ids,
-                stand->target->GetConfig().vocab_size};
+                stand->target->GetConfig().vocab_size,
+                gufo::test::DraftQ4KReference(*stand->mtp)};
     std::string error;
     world.head =
         gufo::hip::QwenMtpGpuExecutor::Create(stand->mtp, kContext, &error);

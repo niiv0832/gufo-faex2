@@ -9,9 +9,11 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/hip/hip_utils.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
 #include "src/models/qwen/hip/mtp/detail/allocation.hpp"
+#include "src/models/qwen/hip/mtp/pack_q4k.hpp"
 #include "src/models/qwen/mtp_draft_vocab.hpp"
 
 namespace gufo::hip {
@@ -226,31 +228,44 @@ void QwenMtpGpuModel::GatherDraftVocab() {
   if (ids.empty() || ids.size() == config.vocab_size) {
     return;
   }
-  const std::size_t bytes = ids.size() * row_bytes;
+  const bool pack = output.type == core::GgmlType::kQ8_0 && hidden % 256 == 0;
+  const auto type = pack ? core::GgmlType::kQ4_K : output.type;
+  const std::size_t bytes = ids.size() * quant::QuantizedRowBytes(type, hidden);
+  allocations_.reserve(allocations_.size() + 1);
   auto* const device =
       static_cast<std::uint8_t*>(detail::AllocateDevice(bytes));
   allocations_.push_back(device);
-  const auto* const source = static_cast<const std::uint8_t*>(output.data);
-  // Runs of consecutive ids move in one copy each.
-  for (std::size_t begin = 0; begin < ids.size();) {
-    std::size_t end = begin + 1;
-    while (end < ids.size() && ids[end] == ids[end - 1] + 1) {
-      ++end;
+  if (pack) {
+    detail::PendingDeviceBuffers temporary;
+    const auto id_bytes = ids.size() * sizeof(ids.front());
+    auto* device_ids = temporary.Allocate<tokenization::TokenId>(id_bytes);
+    CopyToDevice(device_ids, ids.data(), id_bytes);
+    PackMtpQ4K(output.data, device, device_ids, ids.size(), hidden, nullptr);
+    HIP_CHECK(hipGetLastError());
+    HIP_CHECK(hipStreamSynchronize(nullptr));
+  } else {
+    const auto* const source = static_cast<const std::uint8_t*>(output.data);
+    // Runs of consecutive ids move in one copy each.
+    for (std::size_t begin = 0; begin < ids.size();) {
+      std::size_t end = begin + 1;
+      while (end < ids.size() && ids[end] == ids[end - 1] + 1) {
+        ++end;
+      }
+      const auto error =
+          hipMemcpy(device + (begin * row_bytes),
+                    source + (static_cast<std::size_t>(ids[begin]) * row_bytes),
+                    (end - begin) * row_bytes, hipMemcpyDeviceToDevice);
+      if (error != hipSuccess) {
+        throw std::runtime_error(std::string("MTP draft vocabulary copy: ") +
+                                 hipGetErrorString(error));
+      }
+      begin = end;
     }
-    const auto error =
-        hipMemcpy(device + (begin * row_bytes),
-                  source + (static_cast<std::size_t>(ids[begin]) * row_bytes),
-                  (end - begin) * row_bytes, hipMemcpyDeviceToDevice);
-    if (error != hipSuccess) {
-      throw std::runtime_error(std::string("MTP draft vocabulary copy: ") +
-                               hipGetErrorString(error));
-    }
-    begin = end;
   }
   packed_weight_bytes_ += bytes;
   draft_vocab_.output = {
       .data = device,
-      .type = output.type,
+      .type = type,
       .num_elements = ids.size() * hidden,
   };
   draft_vocab_.listed.assign(config.vocab_size, false);
@@ -331,7 +346,11 @@ std::shared_ptr<const QwenMtpGpuModel> QwenMtpGpuModel::CreateEmbedded(
       nullptr, std::move(target_model), std::move(weights), {}, 0, 0.0));
   if (is_moe) {
     try {
+      const auto start = std::chrono::steady_clock::now();
       model->GatherDraftVocab();
+      model->pack_time_seconds_ = std::chrono::duration<double>(
+                                      std::chrono::steady_clock::now() - start)
+                                      .count();
     } catch (const std::exception& exception) {
       if (error_msg != nullptr) {
         *error_msg = exception.what();

@@ -17,6 +17,7 @@
 #include "src/models/qwen/hip/mtp/detail/allocation.hpp"
 #include "src/models/qwen/hip/ops.hpp"
 #include "src/models/qwen/hip/ops/moe.hpp"
+#include "src/models/qwen/mtp_draft_vocab.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -345,9 +346,7 @@ tokenization::TokenId QwenMtpGpuExecutor::ScoreLast() {
   const auto& config = weights.config;
   const std::size_t hidden = config.hidden_size;
   const std::size_t scored = ScoredVocab();
-  const auto& head = scored == config.vocab_size
-                         ? weights.output
-                         : model_->GetDraftVocab().output;
+  const auto& head = ScoreMatrix();
   host_logits_ready_ = false;
   LaunchGEMV(head.data, head.type, d_feedback_hidden_, d_logits_, scored,
              hidden, stream_, models::qwen::QwenGemmMode::kHipMtp);
@@ -374,9 +373,7 @@ void QwenMtpGpuExecutor::ScoreLastTopK(std::size_t k,
   const auto& config = weights.config;
   const std::size_t hidden = config.hidden_size;
   const std::size_t scored = ScoredVocab();
-  const auto& head = scored == config.vocab_size
-                         ? weights.output
-                         : model_->GetDraftVocab().output;
+  const auto& head = ScoreMatrix();
   host_logits_ready_ = false;
   LaunchGEMV(head.data, head.type, d_feedback_hidden_, d_logits_, scored,
              hidden, stream_, models::qwen::QwenGemmMode::kHipMtp);
@@ -415,8 +412,22 @@ void QwenMtpGpuExecutor::FinishStep() {
   HIP_CHECK(hipStreamSynchronize(stream_));
 }
 
-bool QwenMtpGpuExecutor::SupportsSharedScore() const noexcept {
-  const auto type = model_->GetWeights().output.type;
+const models::QwenTensorRef& QwenMtpGpuExecutor::ScoreMatrix(
+    bool whole) const noexcept {
+  const auto& draft = model_->GetDraftVocab();
+  return whole || draft.ids.empty() ? model_->GetWeights().output
+                                    : draft.output;
+}
+
+bool QwenMtpGpuExecutor::NeedsWholeVocabulary(
+    std::span<const tokenization::TokenId> history) const noexcept {
+  const auto& draft = model_->GetDraftVocab();
+  return !draft.ids.empty() &&
+         speculative::MtpDraftNeedsWholeVocabulary(history, draft.listed);
+}
+
+bool QwenMtpGpuExecutor::SupportsSharedScore(bool whole) const noexcept {
+  const auto type = ScoreMatrix(whole).type;
   return type == core::GgmlType::kQ8_0 || type == core::GgmlType::kQ8_K ||
          detail::IsNativeWmmaQuant(type);
 }
@@ -445,9 +456,7 @@ std::vector<tokenization::TokenId> QwenMtpGpuExecutor::ScoreTogether(
         lead.d_shared_hidden_ + (row * hidden), heads[row]->d_feedback_hidden_,
         hidden * sizeof(float), hipMemcpyDeviceToDevice, lead.stream_));
   }
-  const auto& output = scored == config.vocab_size
-                           ? weights.output
-                           : lead.model_->GetDraftVocab().output;
+  const auto& output = lead.ScoreMatrix();
   LaunchBatchedQuantGEMMFp32(output.type, output.data, lead.d_shared_hidden_,
                              lead.d_shared_logits_, heads.size(), scored,
                              hidden, lead.stream_);
@@ -504,9 +513,7 @@ void QwenMtpGpuExecutor::ScoreTogetherTopK(
         lead.d_shared_hidden_ + (row * hidden), heads[row]->d_feedback_hidden_,
         hidden * sizeof(float), hipMemcpyDeviceToDevice, lead.stream_));
   }
-  const auto& output = scored == config.vocab_size
-                           ? weights.output
-                           : lead.model_->GetDraftVocab().output;
+  const auto& output = lead.ScoreMatrix();
   LaunchBatchedQuantGEMMFp32(output.type, output.data, lead.d_shared_hidden_,
                              lead.d_shared_logits_, heads.size(), scored,
                              hidden, lead.stream_);

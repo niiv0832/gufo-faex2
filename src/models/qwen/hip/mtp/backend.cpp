@@ -189,10 +189,8 @@ void QwenMtpGpuDraftBackend::BeginProposal(
 
   // A text in a script the draft vocabulary lacks is drafted from the whole
   // vocabulary; the choice holds for every row of this proposal.
-  const auto& draft_vocab = executor_->GetDraftVocab();
-  executor_->ScoreWholeVocabulary(!draft_vocab.ids.empty() &&
-                                  speculative::MtpDraftNeedsWholeVocabulary(
-                                      prompt_tokens, draft_vocab.listed));
+  executor_->ScoreWholeVocabulary(
+      executor_->NeedsWholeVocabulary(prompt_tokens));
 }
 
 tokenization::TokenId QwenMtpGpuDraftBackend::ChooseSampledDraftToken(
@@ -310,8 +308,10 @@ std::vector<speculative::DraftProposal> QwenMtpGpuDraftBackend::ProposeBatch(
     const auto& request = requests[index];
     if (request.temperature > 0.0F && request.rng_state == nullptr)
       throw std::invalid_argument("MTP sampled proposal requires RNG state");
-    shared = backends[index]->executor_->SupportsSharedScore() &&
-             backends[index]->ProposalRows(request.max_tokens) == 1;
+    const auto& head = *backends[index]->executor_;
+    shared =
+        head.SupportsSharedScore(head.NeedsWholeVocabulary(request.tokens)) &&
+        backends[index]->ProposalRows(request.max_tokens) == 1;
   }
   if (!shared)
     return IDraftBackend::ProposeBatch(requests);
@@ -338,10 +338,10 @@ std::vector<speculative::DraftProposal> QwenMtpGpuDraftBackend::ProposeBatch(
     std::vector<QwenMtpGpuExecutor*> heads;
     bool any_sampled = false;
     bool any_greedy = false;
-    const std::size_t vocabulary = backends[first]->executor_->ScoredVocab();
+    const auto& matrix = backends[first]->executor_->ScoreMatrix();
     for (std::size_t index = first; index < requests.size(); ++index) {
       if (scored[index] ||
-          backends[index]->executor_->ScoredVocab() != vocabulary)
+          &backends[index]->executor_->ScoreMatrix() != &matrix)
         continue;
       scored[index] = true;
       members.push_back(index);

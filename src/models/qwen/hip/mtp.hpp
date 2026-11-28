@@ -39,7 +39,7 @@ public:
       std::string* error_msg = nullptr);
 
   /// The prediction head embedded in the target's own GGUF (MoE checkpoints);
-  /// it reads the target's device weights and packs nothing.
+  /// it shares the full target head and owns the compact draft copy.
   [[nodiscard]] static std::shared_ptr<const QwenMtpGpuModel> CreateEmbedded(
       std::shared_ptr<const QwenGpuModel> target_model,
       std::string* error_msg = nullptr);
@@ -173,8 +173,17 @@ public:
   /// Most heads one shared pass scores.
   static constexpr std::size_t kMaxSharedScoreRows =
       detail::kMtpMaxSharedScoreRows;
-  /// Whether ScoreTogether can serve these heads' LM head.
-  [[nodiscard]] bool SupportsSharedScore() const noexcept;
+  /// The actual output matrix selected for this proposal.
+  [[nodiscard]] const models::QwenTensorRef& ScoreMatrix() const noexcept {
+    return ScoreMatrix(whole_vocab_);
+  }
+  [[nodiscard]] bool NeedsWholeVocabulary(
+      std::span<const tokenization::TokenId> history) const noexcept;
+  /// Preflight uses the incoming history before BeginProposal updates the head.
+  [[nodiscard]] bool SupportsSharedScore(bool whole) const noexcept;
+  [[nodiscard]] bool SupportsSharedScore() const noexcept {
+    return SupportsSharedScore(whole_vocab_);
+  }
   /// The draft tokens of two or more heads of one model that each finished a
   /// step without logits and score the same vocabulary: the LM head rows are
   /// read once for all of them. Each row is the batched exact FP32 projection
@@ -228,6 +237,8 @@ private:
                                           std::uint32_t position,
                                           bool compute_logits,
                                           bool cache_only = false);
+  [[nodiscard]] const models::QwenTensorRef& ScoreMatrix(
+      bool whole) const noexcept;
   void Allocate();
   void Free() noexcept;
 

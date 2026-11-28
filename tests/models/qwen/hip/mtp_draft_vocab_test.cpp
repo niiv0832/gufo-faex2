@@ -1,6 +1,6 @@
 // The MTP draft vocabulary on real weights: the head scores only the rows of
-// speculative::MtpDraftScoresToken, and each of those logits is, bit for bit,
-// the logit the target's whole LM head gives the same token. Switched to the
+// speculative::MtpDraftScoresToken. A Q4_K copy is checked against independent
+// GGML CPU packing, logits, top-32 and probabilities. Switched to the
 // whole vocabulary, the head returns that head's logits. Several heads scored
 // in one pass get rows that do not depend on the other heads of the pass and
 // equal the single-row pass bit for bit.
@@ -17,6 +17,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -32,7 +33,9 @@
 #include "src/models/qwen/hip/mtp.hpp"
 #include "src/models/qwen/hip/ops/gemm.hpp"
 #include "src/models/qwen/mtp_draft_vocab.hpp"
+#include "src/models/qwen/mtp_policy.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
+#include "tests/models/qwen/hip/support/mtp_q4k_reference.hpp"
 
 namespace {
 
@@ -55,6 +58,65 @@ std::vector<float> HiddenRows(std::size_t rows, std::size_t width) {
   return values;
 }
 
+void CheckCpuProjection(const gufo::test::DraftQ4KReference& oracle,
+                        std::span<gufo::hip::QwenMtpGpuExecutor* const> heads,
+                        std::span<const TokenId> ids,
+                        const std::vector<std::vector<float>>& single,
+                        const std::vector<std::vector<float>>& together) {
+  const auto scored = ids.size();
+  const auto k = std::min<std::size_t>(32, scored);
+  std::vector<std::vector<TokenId>> batch_ids;
+  std::vector<std::vector<float>> batch_logits;
+  gufo::hip::QwenMtpGpuExecutor::ScoreTogetherTopK(
+      heads, 32, &batch_ids, &batch_logits, false, nullptr);
+  for (std::size_t r = 0; r < heads.size(); ++r) {
+    const auto expected = oracle.CpuLogits(heads[r]->CopyLastHidden());
+    std::vector<std::size_t> order(scored);
+    std::iota(order.begin(), order.end(), 0);
+    std::partial_sort(
+        order.begin(), order.begin() + k, order.end(), [&](auto a, auto b) {
+          return expected[a] != expected[b] ? expected[a] > expected[b]
+                                            : ids[a] < ids[b];
+        });
+    const float temperature = r % 2 == 0 ? 1.0F : 0.7F;
+    std::vector<double> mass(k);
+    double sum = 0;
+    for (std::size_t j = 0; j < k; ++j) {
+      mass[j] =
+          std::exp((expected[order[j]] - expected[order[0]]) / temperature);
+      sum += mass[j];
+    }
+    std::vector<TokenId> scalar_ids;
+    std::vector<float> scalar_logits;
+    heads[r]->ScoreLastTopK(32, &scalar_ids, &scalar_logits);
+    for (const bool batched : {false, true}) {
+      const auto& top_ids = batched ? batch_ids[r] : scalar_ids;
+      const auto& top_logits = batched ? batch_logits[r] : scalar_logits;
+      const auto& all = batched ? together[r] : single[r];
+      Expect(
+          top_ids.size() == k && top_logits.size() == k && all.size() == scored,
+          "unexpected score shape");
+      std::vector<float> q;
+      gufo::speculative::MtpTopKSoftmax(top_logits, temperature, &q);
+      double worst_logit = 0, worst_q = 0;
+      for (std::size_t j = 0; j < scored; ++j) {
+        Expect(std::isfinite(all[j]), "nonfinite projection");
+        worst_logit = std::max(worst_logit, std::abs(all[j] - expected[j]));
+      }
+      for (std::size_t j = 0; j < k; ++j) {
+        Expect(top_ids[j] == ids[order[j]] && top_logits[j] == all[order[j]],
+               "incorrect top-32 ID/logit");
+        Expect(std::isfinite(q[j]), "nonfinite q");
+        worst_q = std::max(worst_q, std::abs(q[j] - mass[j] / sum));
+      }
+      std::cout << "C" << (batched ? 4 : 1) << ",request=" << r
+                << ",top32=MATCH,max_logit_error=" << worst_logit
+                << ",max_q_error=" << worst_q << '\n';
+      Expect(worst_logit <= 2e-4 && worst_q <= 1e-5,
+             "projection/softmax differs from CPU");
+    }
+  }
+}
 }  // namespace
 #endif
 
@@ -93,6 +155,9 @@ int main(int argc, char** argv) {
       std::cerr << "this head scores the whole vocabulary; skipping\n";
       return 77;
     }
+    const gufo::test::DraftQ4KReference oracle(*mtp);
+    std::cout << "compact_bytes=" << mtp->GetPackedWeightBytes()
+              << ",gather_seconds=" << mtp->GetPackTimeSeconds() << '\n';
     const auto& tokenizer = target->GetTokenizer();
     const std::size_t vocab = config.vocab_size;
     const std::size_t hidden = config.hidden_size;
@@ -163,10 +228,15 @@ int main(int argc, char** argv) {
       HIP_CHECK(hipDeviceSynchronize());
       HIP_CHECK(hipMemcpy(full.data(), d_logits, vocab * sizeof(float),
                           hipMemcpyDeviceToHost));
+      const auto packed_logits = oracle.Active()
+                                     ? oracle.DeviceLogits(last_hidden)
+                                     : std::vector<float>{};
       std::size_t differing = 0;
       std::size_t best = 0;
       for (std::size_t i = 0; i < ids.size(); ++i) {
-        const float reference = full[static_cast<std::size_t>(ids[i])];
+        const float reference = oracle.Active()
+                                    ? packed_logits[i]
+                                    : full[static_cast<std::size_t>(ids[i])];
         differing += std::memcmp(&reference, &logits[i], sizeof(float)) != 0;
         if (logits[i] > logits[best])
           best = i;
@@ -206,11 +276,11 @@ int main(int argc, char** argv) {
     HIP_CHECK(hipFree(d_hidden));
     HIP_CHECK(hipFree(d_logits));
 
-    // Shared scoring: three heads with caches of their own.
+    // Shared scoring: four heads with caches of their own.
     std::vector<std::unique_ptr<gufo::hip::QwenMtpGpuExecutor>> owned;
-    std::vector<gufo::hip::QwenMtpGpuExecutor*> trio;
+    std::vector<gufo::hip::QwenMtpGpuExecutor*> heads;
     const std::size_t primed = tokens.size() - 4;
-    for (std::size_t index = 0; index < 3; ++index) {
+    for (std::size_t index = 0; index < 4; ++index) {
       auto next =
           gufo::hip::QwenMtpGpuExecutor::Create(mtp, kContext, &head_error);
       if (!next)
@@ -219,51 +289,53 @@ int main(int argc, char** argv) {
       next->PrimeBatch(std::span(tokens).subspan(index, primed),
                        std::span(rows).subspan(index * hidden, primed * hidden),
                        0);
-      trio.push_back(next.get());
+      heads.push_back(next.get());
       owned.push_back(std::move(next));
     }
     for (const bool whole : {false, true}) {
       const std::size_t scored = whole ? vocab : ids.size();
-      std::vector<std::vector<float>> single(3), together(3), swapped(3);
-      std::vector<TokenId> single_tokens(3);
+      std::vector<std::vector<float>> single(4), together(4), swapped(4);
+      std::vector<TokenId> single_tokens(4);
       const auto step = [&](std::size_t index, bool logits) {
-        trio[index]->Rewind(static_cast<std::uint32_t>(primed));
-        trio[index]->ScoreWholeVocabulary(whole);
-        const TokenId token = trio[index]->ForwardTargetHidden(
+        heads[index]->Rewind(static_cast<std::uint32_t>(primed));
+        heads[index]->ScoreWholeVocabulary(whole);
+        const TokenId token = heads[index]->ForwardTargetHidden(
             tokens[index + primed],
             std::span(rows).subspan((index + primed) * hidden, hidden),
             static_cast<std::uint32_t>(primed), logits);
-        trio[index]->FinishStep();
+        heads[index]->FinishStep();
         return token;
       };
-      for (std::size_t index = 0; index < 3; ++index) {
+      for (std::size_t index = 0; index < 4; ++index) {
         single_tokens[index] = step(index, true);
-        const auto logits = trio[index]->CopyLastLogits();
+        const auto logits = heads[index]->CopyLastLogits();
         single[index].assign(logits.begin(), logits.end());
       }
-      for (std::size_t index = 0; index < 3; ++index)
+      for (std::size_t index = 0; index < 4; ++index)
         (void)step(index, false);
       const auto shared_tokens =
-          gufo::hip::QwenMtpGpuExecutor::ScoreTogether(trio, true);
-      for (std::size_t index = 0; index < 3; ++index) {
-        const auto logits = trio[index]->CopyLastLogits();
+          gufo::hip::QwenMtpGpuExecutor::ScoreTogether(heads, true);
+      for (std::size_t index = 0; index < 4; ++index) {
+        const auto logits = heads[index]->CopyLastLogits();
         together[index].assign(logits.begin(), logits.end());
       }
-      // Another pass, led by another head, with two of the three rows.
-      for (std::size_t index = 0; index < 3; ++index)
+      if (!whole && oracle.Active())
+        CheckCpuProjection(oracle, heads, ids, single, together);
+      // Another pass, led by another head, with two of the four rows.
+      for (std::size_t index = 0; index < 4; ++index)
         (void)step(index, false);
-      std::vector<gufo::hip::QwenMtpGpuExecutor*> pair{trio[2], trio[0]};
+      std::vector<gufo::hip::QwenMtpGpuExecutor*> pair{heads[2], heads[0]};
       const auto pair_tokens =
           gufo::hip::QwenMtpGpuExecutor::ScoreTogether(pair, true);
       for (const std::size_t index : {std::size_t{2}, std::size_t{0}}) {
-        const auto logits = trio[index]->CopyLastLogits();
+        const auto logits = heads[index]->CopyLastLogits();
         swapped[index].assign(logits.begin(), logits.end());
       }
       float worst = 0.0F;
       std::size_t same_tokens = 0;
       bool ok = pair_tokens[0] == shared_tokens[2] &&
                 pair_tokens[1] == shared_tokens[0];
-      for (std::size_t index = 0; index < 3; ++index) {
+      for (std::size_t index = 0; index < 4; ++index) {
         ok = ok && together[index].size() == scored &&
              single[index].size() == scored;
         std::size_t best = 0;
@@ -275,17 +347,19 @@ int main(int argc, char** argv) {
         }
         ok = ok && shared_tokens[index] ==
                        (whole ? static_cast<TokenId>(best) : ids[best]);
-        if (index != 1) {
+        if (index == 0 || index == 2) {
           ok = ok && std::memcmp(together[index].data(), swapped[index].data(),
                                  scored * sizeof(float)) == 0;
         }
+        ok = ok && std::memcmp(together[index].data(), single[index].data(),
+                               scored * sizeof(float)) == 0;
         same_tokens += shared_tokens[index] == single_tokens[index];
       }
       // On this LM head the shared pass equals the single-row pass exactly.
-      ok = ok && worst == 0.0F && same_tokens == 3;
+      ok = ok && worst == 0.0F && same_tokens == 4;
       std::cout << "shared,whole=" << whole << ",scored=" << scored
                 << ",max_abs_vs_single=" << worst
-                << ",tokens_equal_single=" << same_tokens << "/3,"
+                << ",tokens_equal_single=" << same_tokens << "/4,"
                 << (ok ? "PASS" : "FAIL") << '\n';
       passed = passed && ok;
     }

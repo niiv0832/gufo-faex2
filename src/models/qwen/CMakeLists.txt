@@ -22,6 +22,9 @@ target_sources(gufo_core PRIVATE
    ${PROJECT_SOURCE_DIR}/src/models/qwen/dflash_weights.cpp)
 
 if (ENGINE_ENABLE_HIP)
+  # The search for GGML Q4_K scales compares strictly rounded FP32 errors.
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/src/models/qwen/hip/mtp/pack_q4k.hip
+    TARGET_DIRECTORY gufo_core PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
   find_package(OpenSSL REQUIRED COMPONENTS Crypto)
   target_link_libraries(gufo_core PRIVATE OpenSSL::Crypto)
   target_sources(gufo_core PRIVATE
@@ -85,6 +88,7 @@ if (ENGINE_ENABLE_HIP)
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/prefill_chunk.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/ssm_replay.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/mtp/model.cpp
+    ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/mtp/pack_q4k.hip
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/mtp/executor.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/mtp/backend.cpp
     ${PROJECT_SOURCE_DIR}/src/models/qwen/hip/dflash/model.cpp
