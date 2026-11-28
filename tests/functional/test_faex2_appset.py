@@ -874,6 +874,8 @@ class BlindProtocolTests(unittest.TestCase):
                  (out / "blind_pairs.jsonl").read_text(encoding="utf-8").splitlines()]
         chosen = next(pair for pair in pairs if pair["evaluation"] == "manual"
                       and key[pair["pair_id"]]["a_is"] == "run_b")
+        shared = next(pair for pair in pairs if pair["evaluation"] == "manual"
+                      and key[pair["pair_id"]]["a_is"] == "run_a")
         good = {"scores": {"correctness": 2, "instruction": 2,
                            "russian_clarity": 2, "explanation": 2},
                 "critical_failures": [], "rationale": "Проверено"}
@@ -885,12 +887,13 @@ class BlindProtocolTests(unittest.TestCase):
             for pair in pairs:
                 if pair["evaluation"] != "known_limit":
                     record = {"pair_id": pair["pair_id"],
-                              "a": bad if pair is chosen else good, "b": good}
+                              "a": bad if pair is chosen or pair is shared else good,
+                              "b": bad if pair is shared else good}
                     file.write(json.dumps(record, ensure_ascii=False) + "\n")
         summary = runner.unblind(out, reviews)
         self.assertEqual(summary["outcomes"]["only_b"], 1)
-        self.assertEqual(summary["critical_counts"]["b"], 1)
-        self.assertEqual(summary["critical_counts"]["a"], 0)
+        self.assertEqual(summary["critical_counts"], {"a": 1, "b": 2})
+        self.assertEqual(summary["only_b_critical"], 1)
         self.assertEqual(summary["outcomes"]["only_a"], 0)
 
     def test_sampled_auto_answer_is_also_reviewed_blindly(self):
@@ -915,6 +918,38 @@ class BlindProtocolTests(unittest.TestCase):
                                           ensure_ascii=False) + "\n")
         summary = runner.unblind(out, reviews)
         self.assertEqual(summary["outcomes"]["only_b"], 1)
+
+    def test_greedy_auto_review_tracks_new_labels_independently_of_autocheck(self):
+        for run in (self.run_a, self.run_b):
+            path = run / "report.json"
+            data = json.loads(path.read_text())
+            data["pass_name"] = "greedy"
+            path.write_text(json.dumps(data))
+        out = self._blind()
+        key = json.loads(self._key_path(out).read_text())["pairs"]
+        pairs = [json.loads(line) for line in (out / "blind_pairs.jsonl").read_text().splitlines()]
+        chosen = next(p for p in pairs if p["evaluation"] == "auto"
+                      and key[p["pair_id"]]["a_is"] == "run_b")
+        grade = {"scores": dict.fromkeys(("correctness", "instruction", "russian_clarity",
+                                         "explanation"), 2),
+                 "critical_failures": [], "rationale": "Проверено"}
+        reviews = self.tmp / "reviews.jsonl"
+        with reviews.open("w", encoding="utf-8") as file:
+            for pair in pairs:
+                if pair is chosen:
+                    a = dict(grade, critical_failures=["incorrect_fact", "incorrect_math"])
+                    b = dict(grade, critical_failures=["incorrect_fact"])
+                elif pair["evaluation"] == "manual":
+                    a = b = grade
+                else:
+                    continue
+                file.write(json.dumps({"pair_id": pair["pair_id"], "a": a, "b": b}) + "\n")
+        result = runner.unblind(out, reviews)
+        self.assertEqual(result["critical_counts"], {"a": 1, "b": 1})
+        self.assertEqual(result["only_b_critical"], 1)
+        self.assertEqual(result["new_critical_by_task"],
+                         {key[chosen["pair_id"]]["task"]: ["incorrect_math"]})
+        self.assertEqual(result["outcomes"]["both_ok"], 94)
 
 
 class ProvenanceCalibrateAndReportTests(unittest.TestCase):
@@ -1011,6 +1046,7 @@ class ProvenanceCalibrateAndReportTests(unittest.TestCase):
             "per_variant": {"a": {"ok": 94 - a_wrong, "wrong": a_wrong, "not_graded": 2},
                             "b": {"ok": 94 - b_wrong, "wrong": b_wrong, "not_graded": 2}},
             "critical_counts": {"a": 0, "b": crit_b},
+            "only_b_critical": crit_b,
             "by_domain": {"ocr-text": {"both_ok": 8, "only_a": 0, "only_b": 0, "both_fail": 0}},
             "paired_difference": {"a_minus_b": (a_wrong - b_wrong) / 94,
                                   "b_minus_a": (b_wrong - a_wrong) / 94},
@@ -1029,8 +1065,11 @@ class ProvenanceCalibrateAndReportTests(unittest.TestCase):
         rep_no_sampled = runner.build_appset_report(ga, gb_ok, self.tmp / "r2.json")
         self.assertEqual(rep_no_sampled["status"], "NOT_EXERCISED")
 
+        missing_greedy = runner.build_appset_report(ga, gb_ok, self.tmp / "r3.json",
+                                                    sampled_unblind=sampled_tie)
+        self.assertEqual(missing_greedy["status"], "NOT_EXERCISED")
         rep_pass = runner.build_appset_report(ga, gb_ok, self.tmp / "r3.json",
-                                              sampled_unblind=sampled_tie)
+                                              sampled_tie, sampled_tie)
         self.assertEqual(rep_pass["status"], "DESCRIPTIVE_TASK_GATE_PASS")
         self.assertEqual(rep_pass["q1_qualification"], "REQUIRES_NUMERICAL_SLICE")
         self.assertEqual(len(rep_pass["known_limit_isolated"]), 2)
@@ -1050,6 +1089,54 @@ class ProvenanceCalibrateAndReportTests(unittest.TestCase):
         rep_fail_sampled = runner.build_appset_report(ga, gb_ok, self.tmp / "r6.json",
                                                       sampled_unblind=sampled_bad)
         self.assertEqual(rep_fail_sampled["status"], "FAIL")
+
+    def test_report_gates_on_paired_critical_failures_in_each_review(self):
+        base = self._make_greedy_run("base")
+
+        def review(name, only_b):
+            folder = self._make_sampled_unblind(name, a_wrong=2, b_wrong=2)
+            path = folder / "unblinded.json"
+            data = json.loads(path.read_text())
+            data.update(critical_counts={"a": 2, "b": 2}, only_b_critical=only_b)
+            path.write_text(json.dumps(data))
+            return folder
+
+        shared = review("shared", 0)
+        new = review("new", 1)
+        for greedy, sampled, expected in ((shared, shared, "DESCRIPTIVE_TASK_GATE_PASS"),
+                                          (new, shared, "FAIL"), (shared, new, "FAIL")):
+            with self.subTest(greedy=greedy.name, sampled=sampled.name):
+                report = runner.build_appset_report(base, base, self.tmp / "r.json",
+                                                    greedy, sampled)
+                self.assertEqual(report["status"], expected)
+
+        legacy = self._make_sampled_unblind("legacy", a_wrong=2, b_wrong=2)
+        path = legacy / "unblinded.json"
+        data = json.loads(path.read_text())
+        del data["only_b_critical"]
+        data["critical_counts"] = {"a": 2, "b": 2}
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "unblind"):
+            runner.build_appset_report(base, base, self.tmp / "r.json", shared, legacy)
+
+    def test_archive_replay_still_requires_matched_fixture_hashes(self):
+        base = self._make_greedy_run("base")
+        candidate = self._make_greedy_run("candidate")
+
+        def change_hash(run, name, digest):
+            path = run / "report.json"
+            data = json.loads(path.read_text())
+            data["fixture_sha256"][name] = digest
+            path.write_text(json.dumps(data))
+
+        change_hash(base, "faex2_appset_runner.py", runner.B2_ARCHIVE_RUNNER_SHA256)
+        with self.assertRaisesRegex(ValueError, "fixture_sha256"):
+            runner.build_appset_report(base, candidate, self.tmp / "r.json")
+        change_hash(candidate, "faex2_appset_runner.py", runner.B2_ARCHIVE_RUNNER_SHA256)
+        for run in (base, candidate):
+            change_hash(run, runner.APPSET_FILE, "different")
+        with self.assertRaisesRegex(ValueError, "fixture_sha256"):
+            runner.build_appset_report(base, candidate, self.tmp / "r.json")
 
 
 if __name__ == "__main__":

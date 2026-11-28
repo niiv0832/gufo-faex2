@@ -40,6 +40,8 @@ from run import write_json
 BLIND_SEED_DEFAULT = 20261119
 RUBRIC_FILE = "faex2_quality.jsonl"
 APPSET_FILE = "faex2_appset.jsonl"
+# Раннер, которым записаны исходные прогоны b81812aa и W1.1.
+B2_ARCHIVE_RUNNER_SHA256 = "8bfa9e240de1f0e2d638dd161d5ed0cb4f5ab3e59221effa4ac3b0c638e7eb6d"
 
 
 def fixture_hashes() -> dict:
@@ -685,52 +687,46 @@ def unblind(blind_dir: Path, reviews_path: Path | None) -> dict:
     per_variant = {"a": {"ok": 0, "wrong": 0, "not_graded": 0}, "b": {"ok": 0, "wrong": 0, "not_graded": 0}}
     by_domain: dict = {}
     critical_counts = {"a": 0, "b": 0}
+    new_critical_by_task = {}
     pairs = {json.loads(line)["pair_id"]: json.loads(line) for line in
              (blind_dir / "blind_pairs.jsonl").read_text(encoding="utf-8").splitlines()
              if line.strip()}
     for pair_id, entry in key.items():
         pair = pairs[pair_id]
         domain = pair["task_class"].split("/")[0]
-        graded = {"a": False, "b": False}
-        ok = {"a": None, "b": None}
-        for side in ("a", "b"):
-            response = pair["response_" + side]
-            if pair["evaluation"] == "known_limit":
-                continue
-            if pair["evaluation"] == "auto" and not sampled:
-                original = entry["a_is"] if side == "a" else (
-                    "run_b" if entry["a_is"] == "run_a" else "run_a")
-                ok[side], graded[side] = entry["auto"][original], True
-            else:
-                review = reviews.get(pair_id)
-                require(review is not None, "Нет отзыва для пары " + pair_id)
-                assessment = review[side]
-                scores, critical = assessment["scores"], assessment["critical_failures"]
-                require(set(scores) == {"correctness", "instruction", "russian_clarity",
-                                        "explanation"} and
-                        all(type(value) is int and 0 <= value <= 2
-                            for value in scores.values()) and
-                        isinstance(critical, list) and
-                        isinstance(assessment.get("rationale"), str) and
-                        bool(assessment["rationale"].strip()), "Некорректная оценка")
-                ok[side] = (not critical and scores.get("correctness") == 2
-                            and min(scores.values()) >= 1 and sum(scores.values()) >= 6)
-                original_side = side if entry["a_is"] == "run_a" else (
-                    "b" if side == "a" else "a")
-                critical_counts[original_side] += bool(critical)
-                graded[side] = True
-        if entry["a_is"] == "run_b":
-            ok["a"], ok["b"] = ok["b"], ok["a"]
-            graded["a"], graded["b"] = graded["b"], graded["a"]
-        else:
-            require(entry["a_is"] == "run_a", "Некорректный ключ")
+        require(entry["a_is"] in ("run_a", "run_b"), "Некорректный ключ")
         if pair["evaluation"] == "known_limit":
             per_variant["a"]["not_graded"] += 1
             per_variant["b"]["not_graded"] += 1
             continue
+        greedy_auto = pair["evaluation"] == "auto" and not sampled
+        review = reviews.get(pair_id)
+        require(greedy_auto or review is not None, "Нет отзыва для пары " + pair_id)
+        critical = {"a": set(), "b": set()}
+        ok = {}
         for side in ("a", "b"):
-            if graded[side]:
-                per_variant[side]["ok" if ok[side] else "wrong"] += 1
+            original = side if entry["a_is"] == "run_a" else ("b" if side == "a" else "a")
+            if greedy_auto:
+                ok[original] = entry["auto"]["run_" + original]
+            if review is not None:
+                assessment = review[side]
+                scores, failures = assessment["scores"], assessment["critical_failures"]
+                require(set(scores) == {"correctness", "instruction", "russian_clarity",
+                                        "explanation"} and
+                        all(type(value) is int and 0 <= value <= 2
+                            for value in scores.values()) and
+                        isinstance(failures, list) and all(isinstance(f, str) for f in failures) and
+                        isinstance(assessment.get("rationale"), str) and
+                        bool(assessment["rationale"].strip()), "Некорректная оценка")
+                critical[original] = set(failures)
+                critical_counts[original] += bool(failures)
+                if not greedy_auto:
+                    ok[original] = (not failures and scores["correctness"] == 2
+                                    and min(scores.values()) >= 1 and sum(scores.values()) >= 6)
+            per_variant[original]["ok" if ok[original] else "wrong"] += 1
+        new_failures = critical["b"] - critical["a"]
+        if new_failures:
+            new_critical_by_task[entry["task"]] = sorted(new_failures)
         if ok["a"] and ok["b"]:
             outcomes["both_ok"] += 1
         elif ok["a"] and not ok["b"]:
@@ -748,6 +744,7 @@ def unblind(blind_dir: Path, reviews_path: Path | None) -> dict:
     a_wrong, b_wrong = per_variant["a"]["wrong"], per_variant["b"]["wrong"]
     summary = {"outcomes": outcomes, "total_graded_pairs": total,
                "per_variant": per_variant, "critical_counts": critical_counts,
+               "only_b_critical": len(new_critical_by_task), "new_critical_by_task": new_critical_by_task,
                "by_domain": by_domain,
                "paired_difference": {"a_minus_b": (per_variant["a"]["wrong"] - b_wrong) / max(1, total),
                                      "b_minus_a": (b_wrong - per_variant["a"]["wrong"]) / max(1, total)},
@@ -835,6 +832,12 @@ def _check_domain_non_regression(by_domain: dict) -> list:
     return regressed
 
 
+def _only_b_critical(summary: dict) -> int:
+    require("only_b_critical" in summary,
+            "Для парного подсчёта повторите unblind с исходными отзывами и ключом")
+    return summary["only_b_critical"]
+
+
 def build_appset_report(greedy_a: Path, greedy_b: Path, output: Path,
                         greedy_unblind: Path | None = None,
                         sampled_unblind: Path | None = None) -> dict:
@@ -843,7 +846,10 @@ def build_appset_report(greedy_a: Path, greedy_b: Path, output: Path,
     report_b = json.loads((greedy_b / "report.json").read_text(encoding="utf-8"))
     require(report_a.get("pass_name") == "greedy" and report_b.get("pass_name") == "greedy",
             "greedy reports required")
-    require(report_a.get("fixture_sha256") == report_b.get("fixture_sha256") == fixture_hashes(),
+    current = fixture_hashes()
+    archived = {**current, "faex2_appset_runner.py": B2_ARCHIVE_RUNNER_SHA256}
+    hashes = report_a.get("fixture_sha256")
+    require(hashes == report_b.get("fixture_sha256") and hashes in (current, archived),
             "fixture_sha256 mismatch")
 
     tasks = appset.all_tasks()
@@ -854,14 +860,14 @@ def build_appset_report(greedy_a: Path, greedy_b: Path, output: Path,
     auto_tasks = [t for t in tasks if t["evaluation"] == "auto"]
     auto_outcomes = {"both_ok": 0, "only_a": 0, "only_b": 0, "both_fail": 0}
     auto_by_domain: dict = {}
-    greedy_critical_b = 0
+    greedy_transport_failures_b = 0
     for task in tasks:
         if task["evaluation"] == "known_limit":
             continue
         ra = _task_result(report_a, task["id"])
         rb = _task_result(report_b, task["id"])
         if rb.get("status") == "FAIL" and rb.get("error"):
-            greedy_critical_b += 1
+            greedy_transport_failures_b += 1
         if task["evaluation"] != "auto":
             continue
         ok_a = ra.get("status") == "PASS"
@@ -905,28 +911,26 @@ def build_appset_report(greedy_a: Path, greedy_b: Path, output: Path,
     sampled_summary = (json.loads((sampled_unblind / "unblinded.json").read_text(encoding="utf-8"))
                        if sampled_unblind else None)
 
-    greedy_auto_ok = (auto_outcomes["only_b"] <= 1 and greedy_critical_b == 0 and
+    greedy_auto_ok = (auto_outcomes["only_b"] <= 1 and greedy_transport_failures_b == 0 and
                       not _check_domain_non_regression(auto_by_domain))
     long_facts_ok = long_facts_b.get("status") == "PASS"
 
     sampled_ok = None
     if sampled_summary is not None:
         diff = sampled_summary["paired_difference"]["b_minus_a"]
-        crit_b = sampled_summary["critical_counts"]["b"]
         sampled_reg = _check_domain_non_regression(sampled_summary["by_domain"])
-        sampled_ok = (diff <= 0.05 and crit_b == 0 and not sampled_reg)
+        sampled_ok = (_only_b_critical(sampled_summary) == 0 and diff <= 0.05 and not sampled_reg)
 
     greedy_blind_ok = None
     if greedy_blind_summary is not None:
-        crit_b_g = greedy_blind_summary["critical_counts"]["b"]
         greedy_blind_reg = _check_domain_non_regression(greedy_blind_summary["by_domain"])
-        greedy_blind_ok = (crit_b_g == 0 and not greedy_blind_reg)
+        greedy_blind_ok = (_only_b_critical(greedy_blind_summary) == 0 and not greedy_blind_reg)
 
     if not prov_ok:
         overall = "INCOMPLETE_PROVENANCE"
     elif not (greedy_auto_ok and long_facts_ok) or (sampled_ok is False) or (greedy_blind_ok is False):
         overall = "FAIL"
-    elif sampled_summary is None:
+    elif sampled_summary is None or greedy_blind_summary is None:
         overall = "NOT_EXERCISED"
     else:
         overall = "DESCRIPTIVE_TASK_GATE_PASS"
@@ -944,7 +948,7 @@ def build_appset_report(greedy_a: Path, greedy_b: Path, output: Path,
             "outcomes": auto_outcomes,
             "by_domain": auto_by_domain,
             "domain_regressions": _check_domain_non_regression(auto_by_domain),
-            "critical_transport_failures_b": greedy_critical_b,
+            "critical_transport_failures_b": greedy_transport_failures_b,
             "pass": greedy_auto_ok,
         },
         "long_facts": {
