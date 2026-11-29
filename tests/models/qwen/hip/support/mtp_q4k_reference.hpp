@@ -23,10 +23,8 @@ public:
     const auto& head = model.GetWeights().output;
     const auto& draft = model.GetDraftVocab();
     if (draft.ids.empty() || head.type != core::GgmlType::kQ8_0 ||
-        width_ % 256 != 0)
+        draft.output.type != core::GgmlType::kQ4_K || width_ % 256 != 0)
       return;
-    if (draft.output.type != core::GgmlType::kQ4_K)
-      throw std::runtime_error("compact output is not Q4_K");
     const char* library = std::getenv("GGML_REFERENCE_LIBRARY");
     ggml_.reset(
         dlopen(library ? library : "libggml-base.so", RTLD_NOW | RTLD_LOCAL));

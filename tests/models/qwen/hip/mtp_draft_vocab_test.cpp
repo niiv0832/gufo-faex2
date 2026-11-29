@@ -28,6 +28,7 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/hip_utils.hpp"
+#include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/qwen/gemm_route.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen/hip/mtp.hpp"
@@ -156,11 +157,40 @@ int main(int argc, char** argv) {
       return 77;
     }
     const gufo::test::DraftQ4KReference oracle(*mtp);
-    std::cout << "compact_bytes=" << mtp->GetPackedWeightBytes()
-              << ",gather_seconds=" << mtp->GetPackTimeSeconds() << '\n';
     const auto& tokenizer = target->GetTokenizer();
     const std::size_t vocab = config.vocab_size;
     const std::size_t hidden = config.hidden_size;
+    const auto& full_output = mtp->GetWeights().output;
+    const auto& compact_output = mtp->GetDraftVocab().output;
+    std::cout << "compact_type=" << gufo::core::ToString(compact_output.type)
+              << ",full_type=" << gufo::core::ToString(full_output.type)
+              << ",compact_bytes=" << mtp->GetPackedWeightBytes()
+              << ",gather_seconds=" << mtp->GetPackTimeSeconds() << '\n';
+    if (!oracle.Active()) {
+      Expect(compact_output.type == full_output.type,
+             "compact draft vocabulary changed quantization type");
+      const std::size_t row_bytes =
+          gufo::quant::QuantizedRowBytes(full_output.type, hidden);
+      Expect(row_bytes > 0 &&
+                 mtp->GetPackedWeightBytes() == ids.size() * row_bytes,
+             "unexpected compact draft vocabulary byte size");
+      std::vector<std::uint8_t> source_bytes(vocab * row_bytes);
+      std::vector<std::uint8_t> compact_bytes(ids.size() * row_bytes);
+      HIP_CHECK(hipMemcpy(source_bytes.data(), full_output.data,
+                          source_bytes.size(), hipMemcpyDeviceToHost));
+      HIP_CHECK(hipMemcpy(compact_bytes.data(), compact_output.data,
+                          compact_bytes.size(), hipMemcpyDeviceToHost));
+      for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto* expected_row =
+            source_bytes.data() +
+            (static_cast<std::size_t>(ids[i]) * row_bytes);
+        const auto* actual_row = compact_bytes.data() + (i * row_bytes);
+        Expect(std::memcmp(expected_row, actual_row, row_bytes) == 0,
+               "compact draft row bytes differ at slot " + std::to_string(i));
+      }
+      std::cout << "compact_row_bytes=MATCH,rows=" << ids.size()
+                << ",row_bytes=" << row_bytes << '\n';
+    }
 
     // The list is exactly the tokens the rule keeps, in ascending order.
     std::size_t kept = 0;
@@ -319,8 +349,64 @@ int main(int argc, char** argv) {
         const auto logits = heads[index]->CopyLastLogits();
         together[index].assign(logits.begin(), logits.end());
       }
-      if (!whole && oracle.Active())
+      if (!whole && oracle.Active()) {
         CheckCpuProjection(oracle, heads, ids, single, together);
+      } else {
+        const auto expected_matrix = whole ? full_output : compact_output;
+        for (std::size_t index = 0; index < 4; ++index) {
+          Expect(heads[index]->ScoreMatrix().type == expected_matrix.type &&
+                     heads[index]->ScoreMatrix().data == expected_matrix.data,
+                 "head selected unexpected ScoreMatrix");
+        }
+        const std::size_t k = std::min<std::size_t>(32, scored);
+        std::vector<std::vector<TokenId>> c1_ids(4), c4_ids;
+        std::vector<std::vector<float>> c1_logits(4), c4_logits;
+        std::vector<TokenId> c4_argmax;
+        for (std::size_t index = 0; index < 4; ++index) {
+          (void)step(index, false);
+          heads[index]->ScoreLastTopK(k, &c1_ids[index], &c1_logits[index]);
+        }
+        for (std::size_t index = 0; index < 4; ++index)
+          (void)step(index, false);
+        gufo::hip::QwenMtpGpuExecutor::ScoreTogetherTopK(
+            heads, k, &c4_ids, &c4_logits, true, &c4_argmax);
+        for (std::size_t r = 0; r < 4; ++r) {
+          std::vector<std::size_t> order(scored);
+          std::iota(order.begin(), order.end(), 0);
+          const auto global_id = [&](std::size_t slot) {
+            return whole ? static_cast<TokenId>(slot) : ids[slot];
+          };
+          std::partial_sort(order.begin(), order.begin() + k, order.end(),
+                            [&](std::size_t a, std::size_t b) {
+                              return single[r][a] != single[r][b]
+                                         ? single[r][a] > single[r][b]
+                                         : global_id(a) < global_id(b);
+                            });
+          Expect(c1_ids[r].size() == k && c4_ids[r] == c1_ids[r] &&
+                     c1_logits[r].size() == k && c4_logits[r].size() == k &&
+                     std::memcmp(c1_logits[r].data(), c4_logits[r].data(),
+                                 k * sizeof(float)) == 0 &&
+                     c4_argmax[r] == shared_tokens[r],
+                 "C1/C4 TopK mismatch on request " + std::to_string(r));
+          for (std::size_t j = 0; j < k; ++j) {
+            const float ref_logit = single[r][order[j]];
+            Expect(c1_ids[r][j] == global_id(order[j]) &&
+                       std::memcmp(&c1_logits[r][j], &ref_logit,
+                                   sizeof(float)) == 0,
+                   "TopK differs from full row at rank " + std::to_string(j));
+          }
+          const float temperature = r % 2 == 0 ? 1.0F : 0.7F;
+          std::vector<float> q1, q4;
+          gufo::speculative::MtpTopKSoftmax(c1_logits[r], temperature, &q1);
+          gufo::speculative::MtpTopKSoftmax(c4_logits[r], temperature, &q4);
+          Expect(q1.size() == k && q4.size() == k &&
+                     std::memcmp(q1.data(), q4.data(), k * sizeof(float)) == 0,
+                 "C1/C4 softmax probabilities differ");
+        }
+        std::cout << "topk,whole=" << whole
+                  << ",type=" << gufo::core::ToString(expected_matrix.type)
+                  << ",scored=" << scored << ",c1_c4_topk=MATCH\n";
+      }
       // Another pass, led by another head, with two of the four rows.
       for (std::size_t index = 0; index < 4; ++index)
         (void)step(index, false);
