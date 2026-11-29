@@ -923,11 +923,9 @@ static void LaunchSplitKAttentionHalfPartials(
   const bool deep = static_cast<std::size_t>(start_pos) + 1 >= 512;
   const bool paired_kv = num_kv_heads % 2 == 0;
   if (num_heads == 8 * num_kv_heads && paired_kv && deep) {
-    // Sixteen query heads over two KV heads (Qwen3.6-35B-A3B): four wave64 per
-    // pair of KV heads for one row as well as for verification rows. At 67,600
-    // tokens a layer takes 0.69 ms here against 0.75 ms for two 16-lane heads
-    // per wave32, 0.86 ms for 32-lane heads on a shared tile and 1.19 ms for
-    // one workgroup per head.
+    // For 16 query heads over two KV heads, two verification rows share one
+    // KV head per block. Other row counts use one row and two KV heads per
+    // block. Both layouts use four wave64 per block.
     detail::LaunchVerifySplitKAttentionHalfPartialsWave64(
         q, k_cache, v_cache, scratch, layer_idx, start_pos, rows, max_context,
         num_heads, num_kv_heads, splits, stream);
