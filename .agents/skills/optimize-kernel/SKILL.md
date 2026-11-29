@@ -12,26 +12,28 @@ its `EXPERIMENTS.md` when available, and its launch code. Establish the timed
 scope and arithmetic contract before changing dispatch. Follow the user's
 machine, time, and Git instructions.
 
-## Как применять на FAEX2
+## Applying this workflow on FAEX2
 
-1. **Качество.** Если ядро обещает побитовую точность, побитово сравни все затронутые выходы
-   с независимым эталоном на одинаковых входах. Для приближений, включая переквантование
-   черновой головы MTP, выполни применимые численные проверки Q1 и прикладной набор Б2 в режимах
-   greedy и sampled. У W1.5а совпали все проверенные логиты целевой модели, но численный Q1
-   выявил превышение KL на математике, а Б2 в sampled — три новые критические ошибки.
-   К приёмочному замеру скорости переходи после прохождения проверок качества.
-   [Контракт Q1](../../../docs/faex2/PREFILL_QUALITY_CONTRACT_Q1_PROPOSAL.md) · [Отчёт W1.5а](../../../docs/faex2/W15A_DRAFT_HEAD_Q4K.md)
-2. **Скорость.** Используй pp2048/tg128 для быстрой проверки. Для приёмки выбери режимы
-   и запросы по изменённому коду. При изменении продолжения сессии включи `long-context` и `cache`.
-   Проверь загруженный режим, а для MTP подтверди по счётчикам, что модель предлагала черновики.
-   Сравни контрольную ревизию и кандидата на одинаковой истории кэша отдельно для каждого запроса
-   и каждой фазы. Если замедление превышает одновременно 5% и 3 мс, повтори затронутую историю,
-   чередуя контроль и кандидата. Единичное превышение остаётся `INCONCLUSIVE`.
-   [Правила замеров](../../../tests/functional/README.md)
-3. **Результат.** Запиши решение по 35B в журнал форка и дай ссылку на протокол этапа.
-   В протоколе укажи SHA контроля и кандидата, условия сравнения и место хранения сырых
-   результатов, включая неуспешные прогоны.
-   [Журнал FAEX2](../../../docs/faex2/CHANGELOG.md) · [Пример протокола замеров](../../../docs/faex2/C_RESULT.md)
+1. **Quality.** If a kernel must preserve results bit for bit, compare every affected
+   output bitwise against an independent reference on identical inputs. For approximations
+   such as requantizing the MTP draft head, run the applicable Q1 numerical checks and the
+   B2 application suite with both greedy and sampled decoding. In W1.5a, every target
+   logit checked matched the baseline. Q1 still found KL divergence above the limit on
+   math inputs, and sampled B2 found three new critical errors. Run acceptance benchmarks
+   once the quality checks pass.
+   [Q1 quality contract](../../../docs/faex2/PREFILL_QUALITY_CONTRACT_Q1_PROPOSAL.md) · [W1.5a report](../../../docs/faex2/W15A_DRAFT_HEAD_Q4K.md)
+2. **Timing.** Use pp2048/tg128 for a quick check. For acceptance, select the modes and
+   requests affected by the change. Include `long-context` and `cache` for changes to
+   session continuation. Verify the loaded mode and, for MTP, confirm from the counters
+   that the model proposed draft tokens. Compare the baseline and candidate on identical
+   cache histories for each request and each phase. If a slowdown exceeds both 5% and
+   3 ms, replay the affected history, alternating baseline and candidate runs. A single
+   overrun is `INCONCLUSIVE`.
+   [Timing rules](../../../tests/functional/README.md)
+3. **Reporting.** Record the 35B acceptance decision in the fork changelog and link to
+   the acceptance report. In the report, identify the baseline and candidate commit SHAs,
+   the comparison conditions, and the location of raw results, including failed runs.
+   [FAEX2 changelog](../../../docs/faex2/CHANGELOG.md) · [Sample timing report](../../../docs/faex2/C_RESULT.md)
 
 ## Fast experiment loop
 
