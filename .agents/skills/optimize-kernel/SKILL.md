@@ -7,9 +7,31 @@ metadata:
 
 # Optimize gfx1151 kernels
 
-Read the affected model's `docs/models/<model>/{BENCHMARKS,QUALITY,EXPERIMENTS}.md`
-and its launch code. Establish the timed scope and arithmetic contract before
-changing dispatch. Follow the user's machine, time, and Git instructions.
+Read the affected model's `BENCHMARKS.md` and `QUALITY.md` in `docs/models/<model>/`,
+its `EXPERIMENTS.md` when available, and its launch code. Establish the timed
+scope and arithmetic contract before changing dispatch. Follow the user's
+machine, time, and Git instructions.
+
+## Как применять на FAEX2
+
+1. **Качество.** Если ядро обещает побитовую точность, побитово сравни все затронутые выходы
+   с независимым эталоном на одинаковых входах. Для приближений, включая переквантование
+   черновой головы MTP, выполни применимые численные проверки Q1 и прикладной набор Б2 в режимах
+   greedy и sampled. У W1.5а совпали все проверенные логиты целевой модели, но численный Q1
+   выявил превышение KL на математике, а Б2 в sampled — три новые критические ошибки.
+   К приёмочному замеру скорости переходи после прохождения проверок качества.
+   [Контракт Q1](../../../docs/faex2/PREFILL_QUALITY_CONTRACT_Q1_PROPOSAL.md) · [Отчёт W1.5а](../../../docs/faex2/W15A_DRAFT_HEAD_Q4K.md)
+2. **Скорость.** Используй pp2048/tg128 для быстрой проверки. Для приёмки выбери режимы
+   и запросы по изменённому коду. При изменении продолжения сессии включи `long-context` и `cache`.
+   Проверь загруженный режим, а для MTP подтверди по счётчикам, что модель предлагала черновики.
+   Сравни контрольную ревизию и кандидата на одинаковой истории кэша отдельно для каждого запроса
+   и каждой фазы. Если замедление превышает одновременно 5% и 3 мс, повтори затронутую историю,
+   чередуя контроль и кандидата. Единичное превышение остаётся `INCONCLUSIVE`.
+   [Правила замеров](../../../tests/functional/README.md)
+3. **Результат.** Запиши решение по 35B в журнал форка и дай ссылку на протокол этапа.
+   В протоколе укажи SHA контроля и кандидата, условия сравнения и место хранения сырых
+   результатов, включая неуспешные прогоны.
+   [Журнал FAEX2](../../../docs/faex2/CHANGELOG.md) · [Пример протокола замеров](../../../docs/faex2/C_RESULT.md)
 
 ## Fast experiment loop
 
@@ -34,8 +56,8 @@ changing dispatch. Follow the user's machine, time, and Git instructions.
    noise. A microbenchmark gain must survive the full inference path.
 6. Keep the winning implementation as default. Delete rejected/dead routes;
    do not add environment switches or duplicate tests to preserve experiments.
-   Record one concise retained/rejected row in `EXPERIMENTS.md`, current speeds
-   in `BENCHMARKS.md`, and actual quality evidence in `QUALITY.md`.
+   Record the decision in the FAEX2 fork journal or the model's `EXPERIMENTS.md`
+   as applicable, current speeds in `BENCHMARKS.md`, and quality evidence in `QUALITY.md`.
 
 ## Techniques that worked here
 
