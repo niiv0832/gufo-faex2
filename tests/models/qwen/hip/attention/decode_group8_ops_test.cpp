@@ -1,8 +1,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -20,6 +22,9 @@ constexpr std::uint32_t kHeads = 16;
 constexpr std::uint32_t kSharedKvHeads = 2;
 constexpr std::uint32_t kHeadDim = 256;
 constexpr std::size_t kWidth = static_cast<std::size_t>(kHeads) * kHeadDim;
+constexpr std::size_t kRowScratch =
+    gufo::hip::detail::DecodeAttentionScratchElements(kHeads, kHeadDim);
+constexpr std::uint32_t kPairContext = 65538;
 
 // Deterministic values in [-1, 1) with a wide spread of magnitudes, so the
 // running maximum of the online softmax moves throughout a partition.
@@ -103,16 +108,83 @@ std::vector<float> Run(const Device& device, const float* query,
   return host;
 }
 
+void CheckRow(std::string_view field, std::uint32_t length, std::size_t row,
+              std::span<const float> actual, std::span<const float> reference) {
+  if (std::memcmp(actual.data(), reference.data(), actual.size_bytes()) == 0) {
+    return;
+  }
+  for (std::size_t i = 0; i < actual.size(); ++i) {
+    if (std::memcmp(&actual[i], &reference[i], sizeof(float)) != 0) {
+      std::cerr << field << " differs at length " << length << ", row " << row
+                << ", element " << i << "\n";
+      std::abort();
+    }
+  }
+}
+
+// Compare the two-row operator with two scalar calls, each reading the same
+// Q/K/V and ending at its own causal position. At multiples of 32 the extra
+// token changes ceil(length / splits) and moves interior partition starts.
+void TestPairMatchesScalar(const Device& device, const float* query,
+                           const float* gate, float* output, float* scratch,
+                           std::ofstream& dump) {
+  constexpr std::uint32_t lengths[] = {126, 127, 128, 129,   511,   512,  513,
+                                       543, 574, 607, 32768, 65536, 65537};
+  std::vector<float> pair_scratch(2 * kRowScratch);
+  std::vector<float> scalar_scratch(kRowScratch);
+  for (const auto length : lengths) {
+    HIP_CHECK(hipMemset(scratch, 0xa5, pair_scratch.size() * sizeof(float)));
+    HIP_CHECK(hipMemset(output, 0xa5, 2 * kWidth * sizeof(float)));
+    const auto pair = Run(device, query, gate, output, scratch,
+                          pair_scratch.size(), length - 1, 2);
+    HIP_CHECK(hipMemcpy(pair_scratch.data(), scratch,
+                        pair_scratch.size() * sizeof(float),
+                        hipMemcpyDeviceToHost));
+    for (std::size_t row = 0; row < 2; ++row) {
+      HIP_CHECK(hipMemset(scratch, 0x5a, kRowScratch * sizeof(float)));
+      HIP_CHECK(hipMemset(output, 0x5a, kWidth * sizeof(float)));
+      const auto scalar =
+          Run(device, query + row * kWidth, gate + row * kWidth, output,
+              scratch, kRowScratch, length - 1 + row, 1);
+      const auto actual = std::span(pair).subspan(row * kWidth, kWidth);
+      CheckRow("Attention output", length, row, actual, scalar);
+      if (dump.is_open()) {
+        dump.write(reinterpret_cast<const char*>(actual.data()),
+                   actual.size_bytes());
+      }
+      constexpr auto threshold =
+          gufo::hip::detail::kSplitKDecodeAttentionMinContext;
+      if (length + row < threshold) {
+        continue;
+      }
+      // When the pair straddles the split-K threshold the fallback submits
+      // each row separately and writes the second row into the first slot.
+      const auto slot = length < threshold ? 0 : row;
+      HIP_CHECK(hipMemcpy(scalar_scratch.data(), scratch,
+                          kRowScratch * sizeof(float), hipMemcpyDeviceToHost));
+      const auto partials =
+          std::span(pair_scratch).subspan(slot * kRowScratch, kRowScratch);
+      CheckRow("Split-K scratch", length, row, partials, scalar_scratch);
+      if (dump.is_open()) {
+        dump.write(reinterpret_cast<const char*>(partials.data()),
+                   partials.size_bytes());
+      }
+    }
+  }
+  std::cout << "Two-row outputs and split-K partials match scalar attention at "
+            << std::size(lengths) << " causal lengths through 64K\n";
+}
+
 // Sixteen query heads over two KV heads must reproduce, bit for bit, the
 // kernel that gives every query head its own workgroup and cache stream.
-void TestSharedGroupMatchesIndependentHeads() {
+void TestSharedGroupMatchesIndependentHeads(std::ofstream& dump) {
   constexpr std::uint32_t max_start = 33001;
   constexpr std::size_t max_rows = 3;
   constexpr std::uint32_t context = max_start + max_rows + 8;
   constexpr std::uint32_t starts[] = {127,  510,  511,   512,   513,
                                       1000, 4097, 16383, 20011, max_start};
 
-  const Device shared = Upload(kSharedKvHeads, context);
+  const Device shared = Upload(kSharedKvHeads, kPairContext);
   const Device independent = Upload(kHeads, context);
 
   std::vector<float> host_query(max_rows * kWidth),
@@ -127,9 +199,7 @@ void TestSharedGroupMatchesIndependentHeads() {
   auto* query = DeviceAlloc<float>(host_query.size());
   auto* gate = DeviceAlloc<float>(host_gate.size());
   auto* output = DeviceAlloc<float>(max_rows * kWidth);
-  const std::size_t scratch_elements =
-      max_rows *
-      gufo::hip::detail::DecodeAttentionScratchElements(kHeads, kHeadDim);
+  const std::size_t scratch_elements = max_rows * kRowScratch;
   auto* scratch = DeviceAlloc<float>(scratch_elements);
   HIP_CHECK(hipMemcpy(query, host_query.data(),
                       host_query.size() * sizeof(float),
@@ -164,6 +234,7 @@ void TestSharedGroupMatchesIndependentHeads() {
   std::cout << "Sixteen-over-two decode attention is bit-identical to "
                "independent heads for "
             << std::size(starts) << " positions x " << max_rows << " rows\n";
+  TestPairMatchesScalar(shared, query, gate, output, scratch, dump);
   for (void* pointer :
        {static_cast<void*>(shared.keys), static_cast<void*>(shared.values),
         static_cast<void*>(independent.keys),
@@ -177,7 +248,7 @@ void TestSharedGroupMatchesIndependentHeads() {
 }  // namespace
 #endif
 
-int main() {
+int main(int argc, char** argv) {
 #if defined(ENGINE_ENABLE_HIP)
   const int device_status =
       gufo::test::GateHipDevice(gufo::test::HipDeviceRequirement::kOptional,
@@ -185,7 +256,18 @@ int main() {
   if (device_status != gufo::test::kHipTestSuccess) {
     return device_status;
   }
-  TestSharedGroupMatchesIndependentHeads();
+  std::ofstream dump;
+  if (argc == 3 && std::string_view(argv[1]) == "--dump-pairs") {
+    dump.exceptions(std::ios::failbit | std::ios::badbit);
+    dump.open(argv[2], std::ios::binary);
+  } else if (argc != 1) {
+    std::cerr << "Usage: " << argv[0] << " [--dump-pairs FILE]\n";
+    return 1;
+  }
+  TestSharedGroupMatchesIndependentHeads(dump);
+  if (dump.is_open()) {
+    dump.close();
+  }
   std::cout << "Qwen 16-over-2 decode attention ops test passed on gfx1151.\n";
   return 0;
 #else

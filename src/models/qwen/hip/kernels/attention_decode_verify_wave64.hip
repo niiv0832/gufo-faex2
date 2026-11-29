@@ -19,7 +19,7 @@ namespace {
 // layout are SplitKAttentionHead's, as in
 // QwenDecodeSplitKAttentionHalfPartialsKernel<6, 16>; the score tree
 // runs on DPP row exchanges because a 16-lane head is one DPP row.
-template<unsigned HeadsPerKv>
+template<unsigned HeadsPerKv, unsigned RowsPerBlock = 1>
 __launch_bounds__(HeadsPerKv * 32) __global__
     void QwenVerifySplitKAttentionHalfPartialsWave64Kernel(
         const float* __restrict__ q, const __half* __restrict__ k_cache,
@@ -33,16 +33,23 @@ __launch_bounds__(HeadsPerKv * 32) __global__
   using Head = SplitKAttentionHead<lanes, true>;
   constexpr std::uint32_t head_dim = Head::kHeadDim;
   constexpr std::uint32_t heads_per_kv = HeadsPerKv;
-  constexpr std::uint32_t kv_heads_per_block = 2;
+  // The group8 block assigns its four waves to two KV heads of a single
+  // row, or to one KV head shared by two consecutive verification rows.
+  static_assert(RowsPerBlock == 1 || (RowsPerBlock == 2 && HeadsPerKv == 8));
+  constexpr std::uint32_t kv_heads_per_block = 2 / RowsPerBlock;
   constexpr std::uint32_t heads_per_block = heads_per_kv * kv_heads_per_block;
-  constexpr unsigned tile = 4;
+  constexpr unsigned tile = 4 * RowsPerBlock;
 
-  const std::size_t row = blockIdx.y;
+  constexpr unsigned threads_per_row = heads_per_block * lanes;
+  const unsigned row_in_block =
+      RowsPerBlock == 1 ? 0 : threadIdx.x / threads_per_row;
+  const std::size_t row = blockIdx.y * RowsPerBlock + row_in_block;
   q += row * num_heads * head_dim;
   scratch += row * num_heads * kSplitKDecodeAttentionMaxSplits * (head_dim + 2);
-  pos += blockIdx.y;
+  pos += blockIdx.y * RowsPerBlock;
 
-  const std::uint32_t local_head = threadIdx.x / lanes;
+  const std::uint32_t local_head =
+      (threadIdx.x - row_in_block * threads_per_row) / lanes;
   const std::uint32_t head = blockIdx.x * heads_per_block + local_head;
   const std::uint32_t split = blockIdx.z;
   const std::uint32_t lane = threadIdx.x % lanes;
@@ -55,12 +62,14 @@ __launch_bounds__(HeadsPerKv * 32) __global__
       q + (static_cast<std::size_t>(head) * head_dim));
   const std::size_t kv_width =
       static_cast<std::size_t>(num_kv_heads) * head_dim;
-  // The block's two KV heads are adjacent inside every token row.
+  // Consecutive KV heads are adjacent inside every token row.
   const std::size_t cache_block_offset =
       (static_cast<std::size_t>(layer_idx) * max_context * kv_width) +
       (static_cast<std::size_t>(blockIdx.x) * kv_heads_per_block * head_dim);
-  const auto [partition_begin, partition_end] =
-      SplitKDecodePartition(pos, split, split_count);
+  const auto first = SplitKDecodePartition(pos, split, split_count);
+  const auto last =
+      SplitKDecodePartition(pos + RowsPerBlock - 1, split, split_count);
+  const auto partition = row_in_block == 0 ? first : last;
   const float scale = rsqrtf(static_cast<float>(head_dim));
 
   Head state;
@@ -70,22 +79,22 @@ __launch_bounds__(HeadsPerKv * 32) __global__
     state.Accumulate(score, value, lane);
   };
 
-  // Stage both KV heads of a four-token tile once for every head.
+  // Stage the union of the two rows' partitions. Their starts can differ
+  // when the extra token increases ceil(sequence_length / split_count).
   __shared__ __align__(16) __half keys[kv_heads_per_block][tile][head_dim];
   __shared__ __align__(16) __half values[kv_heads_per_block][tile][head_dim];
   constexpr unsigned vectors_per_token = kv_heads_per_block * head_dim / 8;
   const auto token_stride = static_cast<std::uint32_t>(kv_width);
-  for (std::size_t begin = partition_begin; begin < partition_end;
-       begin += tile) {
+  for (std::size_t begin = first.begin; begin < last.end; begin += tile) {
     const unsigned count =
-        static_cast<unsigned>(min(std::size_t{tile}, partition_end - begin));
+        static_cast<unsigned>(min(std::size_t{tile}, last.end - begin));
     // Tiles are consecutive tokens: one wave-uniform base per tile keeps
     // each thread's offset at 32 bits.
     const std::size_t tile_offset = cache_block_offset + begin * kv_width;
     const __half* key_tile = k_cache + tile_offset;
     const __half* value_tile = v_cache + tile_offset;
     for (unsigned vector = threadIdx.x; vector < count * vectors_per_token;
-         vector += heads_per_block * lanes) {
+         vector += threads_per_row * RowsPerBlock) {
       const unsigned token = vector / vectors_per_token;
       const unsigned element = (vector % vectors_per_token) * 8;
       const std::uint32_t offset = token * token_stride + element;
@@ -98,8 +107,18 @@ __launch_bounds__(HeadsPerKv * 32) __global__
           *reinterpret_cast<const uint4*>(value_tile + offset);
     }
     __syncthreads();
+    unsigned from = 0, to = count;
+    if constexpr (RowsPerBlock == 2) {
+      if (begin < partition.begin)
+        from = static_cast<unsigned>(
+            min(std::size_t{count}, partition.begin - begin));
+      to = begin < partition.end
+               ? static_cast<unsigned>(
+                     min(std::size_t{count}, partition.end - begin))
+               : 0;
+    }
 #pragma unroll 1
-    for (unsigned token = 0; token < count; ++token) {
+    for (unsigned token = from; token < to; ++token) {
       accumulate(keys[local_kv][token], values[local_kv][token]);
     }
     __syncthreads();
@@ -121,6 +140,11 @@ void LaunchVerifySplitKAttentionHalfPartialsWave64(
         <<<grid, 192, 0, stream>>>(q, k_cache, v_cache, scratch, layer_idx,
                                    start_pos, max_context, num_heads,
                                    num_kv_heads, splits);
+  } else if (rows == 2 && num_heads == 16 && num_kv_heads == 2) {
+    QwenVerifySplitKAttentionHalfPartialsWave64Kernel<8, 2>
+        <<<dim3(num_kv_heads, 1, splits), 256, 0, stream>>>(
+            q, k_cache, v_cache, scratch, layer_idx, start_pos, max_context,
+            num_heads, num_kv_heads, splits);
   } else {
     assert(num_heads == 8 * num_kv_heads && "six or eight heads per KV head");
     QwenVerifySplitKAttentionHalfPartialsWave64Kernel<8>
