@@ -1,5 +1,7 @@
 # Gufo FAEX2 — Qwen3.6-35B-A3B
 
+> **Архив с 5 декабря 2026 года.** Разработка форка для Qwen3.6-35B-A3B завершена. Стенд FAEX2 перешёл на Qwen4-35B-A3B и [официальный Gufo](https://github.com/gufo-org/gufo). Этот репозиторий сохраняет историю форка.
+
 Узкий форк для **Qwen3.6-35B-A3B, спекулятивного декодирования и зрения** на FEVM FAEX2 128 ГБ / AMD Ryzen AI Max+ PRO 495 (gfx1151). Цель — быстрый русскоязычный семейный сервис через общий API; агенты и их инструменты работают отдельно. База — [mikealanni/gufo](https://github.com/mikealanni/gufo), исходный проект — [gufo-org/gufo](https://github.com/gufo-org/gufo). Лицензия MIT и исходное авторство сохранены.
 
 **Начало работы и новая сессия агента:** [AGENTS.md](AGENTS.md) → [текущий контекст](docs/faex2/CONTEXT.md).
